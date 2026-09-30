@@ -447,13 +447,17 @@ public sealed class TranscodeSession : IDisposable
                 {
                     monitorCancellation.Cancel();
                     Kill(process);
-                    await monitor;
-                    lock (_sync)
+                    try { await monitor; }
+                    finally
                     {
-                        if (ReferenceEquals(_activeProcess, process)) { _activeProcess = null; _suspended = false; }
+                        // Cleanup must run even if the watchdog itself fails.
+                        lock (_sync)
+                        {
+                            if (ReferenceEquals(_activeProcess, process)) { _activeProcess = null; _suspended = false; }
+                        }
+                        if (Directory.Exists(WorkingDirectory))
+                            foreach (var file in Directory.EnumerateFiles(WorkingDirectory, $"g{generation}-{runId}-*.tmp.ts")) TryDelete(file);
                     }
-                    if (Directory.Exists(WorkingDirectory))
-                        foreach (var file in Directory.EnumerateFiles(WorkingDirectory, $"g{generation}-{runId}-*.tmp.ts")) TryDelete(file);
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
@@ -475,7 +479,11 @@ public sealed class TranscodeSession : IDisposable
                 await Task.Delay(100, token);
                 foreach (var path in Directory.EnumerateFiles(WorkingDirectory, pattern))
                 {
-                    if (!File.Exists(path) || new FileInfo(path).Length <= MaxCachedBytes) continue;
+                    long length;
+                    try { length = new FileInfo(path).Length; }
+                    catch (FileNotFoundException) { continue; } // CSV publisher moved the closed file.
+                    catch (DirectoryNotFoundException) when (token.IsCancellationRequested || !Directory.Exists(WorkingDirectory)) { return; }
+                    if (length <= MaxCachedBytes) continue;
                     _log.LogError("FFmpeg media {Id} exceeded the {Limit} byte limit for an incomplete segment", MediaFileId, MaxCachedBytes);
                     Kill(process);
                     return;
@@ -620,8 +628,8 @@ public sealed class TranscodeSession : IDisposable
         yield return "-ss"; yield return Math.Max(0, start - 2).ToString("R", Culture);
         yield return "-readrate"; yield return "8";
         yield return "-i"; yield return _sourcePath;
-        // With -copyts FFmpeg interprets output -t against the absolute source PTS.
-        // -to must therefore name the absolute boundary, including a nonzero first PTS.
+        // Transcode seeks discard decoded preroll; streamcopy keeps a native unpublished prelude.
+        // Native cuts below are relative to the first reference packet, while output retains the VOD timeline.
         if (!_plan.CopyVideo) { yield return "-ss"; yield return start.ToString("R", Culture); }
         yield return "-map"; yield return "0:v:0";
         if (_probe?.AudioTracks.Count is not 0)
