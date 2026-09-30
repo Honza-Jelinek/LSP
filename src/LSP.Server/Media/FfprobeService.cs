@@ -43,6 +43,8 @@ public sealed record MediaProbe(
     public int? VideoBitDepth { get; init; }
     public string? ColorTransfer { get; init; }
     public string? ColorPrimaries { get; init; }
+    public string? ColorSpace { get; init; }
+    public string? ColorRange { get; init; }
     public bool IsHdr => ColorTransfer?.ToLowerInvariant() is "smpte2084" or "arib-std-b67";
 }
 
@@ -117,7 +119,7 @@ public sealed class FfprobeService(FfmpegLocator locator, ILogger<FfprobeService
 
         string? video = null, audio = null;
         int? width = null, height = null;
-        string? profile = null, pixelFormat = null, transfer = null, primaries = null;
+        string? profile = null, pixelFormat = null, transfer = null, primaries = null, colorSpace = null, colorRange = null;
         int? bitDepth = null;
         var audioTracks = new List<AudioTrackInfo>();
         var audioOrdinal = 0;
@@ -138,6 +140,8 @@ public sealed class FfprobeService(FfmpegLocator locator, ILogger<FfprobeService
                     pixelFormat = ReadString(s, "pix_fmt");
                     transfer = ReadString(s, "color_transfer");
                     primaries = ReadString(s, "color_primaries");
+                    colorSpace = ReadString(s, "color_space");
+                    colorRange = ReadString(s, "color_range");
                     if (s.TryGetProperty("bits_per_raw_sample", out var bits)
                         && int.TryParse(bits.ToString(), out var depth) && depth > 0)
                         bitDepth = depth;
@@ -193,7 +197,7 @@ public sealed class FfprobeService(FfmpegLocator locator, ILogger<FfprobeService
         return new MediaProbe(container, video, audio, duration, width, height, audioTracks, subtitleTracks)
         {
             VideoProfile = profile, PixelFormat = pixelFormat, VideoBitDepth = bitDepth,
-            ColorTransfer = transfer, ColorPrimaries = primaries
+            ColorTransfer = transfer, ColorPrimaries = primaries, ColorSpace = colorSpace, ColorRange = colorRange
         };
     }
 

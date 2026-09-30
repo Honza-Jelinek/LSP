@@ -355,9 +355,12 @@ public sealed class TranscodeSessionTests
     }
 
     [Theory]
-    [InlineData("smpte2084")]
-    [InlineData("arib-std-b67")]
-    public async Task Synthetic_hdr_markers_tone_map_to_tagged_rec709(string transfer)
+    [InlineData("smpte2084", "bt2020", null, null, "yuv420p10le")]
+    [InlineData("arib-std-b67", "bt2020", null, null, "yuv420p10le")]
+    [InlineData("smpte2084", "smpte432", "bt2020nc", "pc", "yuv420p10le")]
+    [InlineData("arib-std-b67", "smpte432", null, null, "gbrp10le")]
+    public async Task Synthetic_hdr_markers_tone_map_to_tagged_rec709(string transfer, string primaries,
+        string? matrix, string? range, string pixelFormat)
     {
         if (ToolDirectory is null) return;
         var dir = NewDir();
@@ -366,9 +369,9 @@ public sealed class TranscodeSessionTests
             var input = Path.Combine(dir, "marker.mkv");
             // A synthetic 10-bit marker tests the filter contract; it is not a mastered HDR movie.
             await Run("ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
-                "testsrc2=size=160x90:rate=24:duration=1", "-pix_fmt", "yuv420p10le", "-c:v", "ffv1",
-                "-color_primaries", "bt2020", "-color_trc", transfer, "-colorspace", "bt2020nc", "-an", "-y", input);
-            var probe = (await Probe(input)) with { ColorTransfer = transfer, ColorPrimaries = "bt2020" };
+                "testsrc2=size=160x90:rate=24:duration=1", "-vf", range == "pc" ? "scale=in_range=tv:out_range=pc" : "null", "-pix_fmt", pixelFormat, "-c:v", "ffv1",
+                "-color_primaries", primaries, "-color_trc", transfer, "-colorspace", matrix ?? "bt2020nc", "-color_range", range ?? "tv", "-an", "-y", input);
+            var probe = (await Probe(input)) with { ColorTransfer = transfer, ColorPrimaries = primaries, ColorSpace = matrix, ColorRange = range };
             Assert.True(probe.IsHdr);
             using var session = new TranscodeSession(85, input,
                 new PlaybackPlan(PlaybackMode.Hls, false, false) { RequiresToneMapping = true },
@@ -453,6 +456,43 @@ public sealed class TranscodeSessionTests
         using var json = System.Text.Json.JsonDocument.Parse(output);
         return json.RootElement.GetProperty("packets").EnumerateArray()
             .Select(p => p.GetProperty("pts_time").GetString() + ":" + p.GetProperty("data_hash").GetString()).ToList();
+    }
+
+    [Fact]
+    public async Task Unsupported_explicit_hdr_metadata_fails_with_encoder_and_media_diagnostics()
+    {
+        if (ToolDirectory is null) return;
+        var input = Path.Combine(AppContext.BaseDirectory, "Fixtures", "h264-bframes-eac3.mkv");
+        var dir = NewDir();
+        try
+        {
+            var probe = (await Probe(input)) with
+            {
+                ColorTransfer = "smpte2084", ColorPrimaries = "smpte432", ColorSpace = "unsupported-matrix"
+            };
+            var logger = new RecordingLogger();
+            using var session = new TranscodeSession(88, input,
+                new PlaybackPlan(PlaybackMode.Hls, false, false) { RequiresToneMapping = true },
+                probe.DurationSeconds!.Value, Path.Combine(dir, "segments"), Tool("ffmpeg"), "libopenh264",
+                logger, probe, Tool("ffprobe"));
+            Assert.Null(await session.GetSegmentAsync(0));
+            Assert.Contains(logger.Errors, line => line.Contains("media 88") && line.Contains("segment 0") &&
+                line.Contains("libopenh264") && line.Contains("unsupported-matrix"));
+        }
+        finally { TryDelete(dir); }
+    }
+
+    private sealed class RecordingLogger : Microsoft.Extensions.Logging.ILogger
+    {
+        public System.Collections.Concurrent.ConcurrentBag<string> Errors { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel level) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel level, Microsoft.Extensions.Logging.EventId id,
+            TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (level >= Microsoft.Extensions.Logging.LogLevel.Warning)
+                Errors.Add(formatter(state, exception) + " " + exception?.Message);
+        }
     }
 
     private static async Task<MediaProbe> Probe(string path)
