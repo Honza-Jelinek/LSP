@@ -36,7 +36,15 @@ public sealed record MediaProbe(
     int? Width,
     int? Height,
     IReadOnlyList<AudioTrackInfo> AudioTracks,
-    IReadOnlyList<SubtitleTrackInfo> SubtitleTracks);
+    IReadOnlyList<SubtitleTrackInfo> SubtitleTracks)
+{
+    public string? VideoProfile { get; init; }
+    public string? PixelFormat { get; init; }
+    public int? VideoBitDepth { get; init; }
+    public string? ColorTransfer { get; init; }
+    public string? ColorPrimaries { get; init; }
+    public bool IsHdr => ColorTransfer?.ToLowerInvariant() is "smpte2084" or "arib-std-b67";
+}
 
 /// <summary>Spustí ffprobe a vyparsuje kodeky/kontejner/rozlišení z JSON výstupu.</summary>
 public sealed class FfprobeService(FfmpegLocator locator, ILogger<FfprobeService> log)
@@ -109,6 +117,8 @@ public sealed class FfprobeService(FfmpegLocator locator, ILogger<FfprobeService
 
         string? video = null, audio = null;
         int? width = null, height = null;
+        string? profile = null, pixelFormat = null, transfer = null, primaries = null;
+        int? bitDepth = null;
         var audioTracks = new List<AudioTrackInfo>();
         var audioOrdinal = 0;
         var subtitleTracks = new List<SubtitleTrackInfo>();
@@ -124,6 +134,14 @@ public sealed class FfprobeService(FfmpegLocator locator, ILogger<FfprobeService
                 if (type == "video" && video is null)
                 {
                     video = codec;
+                    profile = ReadString(s, "profile");
+                    pixelFormat = ReadString(s, "pix_fmt");
+                    transfer = ReadString(s, "color_transfer");
+                    primaries = ReadString(s, "color_primaries");
+                    if (s.TryGetProperty("bits_per_raw_sample", out var bits)
+                        && int.TryParse(bits.ToString(), out var depth) && depth > 0)
+                        bitDepth = depth;
+                    else if (pixelFormat is "yuv420p" or "yuvj420p") bitDepth = 8;
                     if (s.TryGetProperty("width", out var w)) width = w.GetInt32();
                     if (s.TryGetProperty("height", out var h)) height = h.GetInt32();
                 }
@@ -172,8 +190,16 @@ public sealed class FfprobeService(FfmpegLocator locator, ILogger<FfprobeService
             }
         }
 
-        return new MediaProbe(container, video, audio, duration, width, height, audioTracks, subtitleTracks);
+        return new MediaProbe(container, video, audio, duration, width, height, audioTracks, subtitleTracks)
+        {
+            VideoProfile = profile, PixelFormat = pixelFormat, VideoBitDepth = bitDepth,
+            ColorTransfer = transfer, ColorPrimaries = primaries
+        };
     }
+
+    private static string? ReadString(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString() : null;
 
     private static string? ReadTag(JsonElement stream, string name)
     {
