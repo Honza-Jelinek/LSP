@@ -362,94 +362,128 @@ public sealed class TranscodeSession : IDisposable
     {
         foreach (var profile in _plan.CopyVideo ? new[] { "copy" } : EncoderProfiles())
         {
-            var runId = Guid.NewGuid().ToString("N");
-            var output = Path.Combine(WorkingDirectory, $"g{generation}-{runId}-%05d.tmp.ts");
-            var psi = new ProcessStartInfo(_ffmpegPath)
-            {
-                RedirectStandardError = true, RedirectStandardOutput = true,
-                UseShellExecute = false, CreateNoWindow = true
-            };
-            _log.LogInformation("FFmpeg media {Id} starting encoder {Encoder}, audio {Audio}, requested segment {First}, generation {Generation}", MediaFileId, profile, _audioOrdinal, first, generation);
-            var origin = _plan.CopyVideo ? await ReadSeekOriginAsync(first, token) : _boundaries![Math.Max(0, first - 1)];
-            foreach (var arg in BuildArgs(first, output, profile, origin)) psi.ArgumentList.Add(arg);
-            token.ThrowIfCancellationRequested();
-            using var process = Process.Start(psi) ?? throw new InvalidOperationException("ffmpeg could not start");
-            lock (_sync)
-            {
-                if (token.IsCancellationRequested || _disposed) { Kill(process); return; }
-                _activeProcess = process;
-                _suspended = false;
-                SetSuspended(_paused || _demand < first);
-            }
-            using var registration = token.Register(() => Kill(process));
-            var stderr = ReadStderrTailAsync(process.StandardError);
-            var published = false;
             try
             {
-                while (await process.StandardOutput.ReadLineAsync(token) is { } line)
+                var runId = Guid.NewGuid().ToString("N");
+                var output = Path.Combine(WorkingDirectory, $"g{generation}-{runId}-%05d.tmp.ts");
+                var psi = new ProcessStartInfo(_ffmpegPath)
                 {
-                    var fields = line.Split(',');
-                    if (fields.Length < 3) continue;
-                    var temp = Path.Combine(WorkingDirectory, fields[0].Trim('"'));
-                    _log.LogDebug("FFmpeg media {Id} completed native segment {Csv}", MediaFileId, line);
-                    var name = Path.GetFileName(temp);
-                    var number = name.Split('-').Last().Split('.')[0];
-                    if (!int.TryParse(number, out var index)) continue;
-                    if (index >= first && index < _boundaries!.Length - 1)
-                    {
-                        var expectedStart = _boundaries[index] + (_plan.CopyVideo ? _sourceFirstKeyframe : 0);
-                        var expectedEnd = _boundaries[index + 1] + (_plan.CopyVideo ? _sourceFirstKeyframe : 0);
-                        if (!double.TryParse(fields[1], NumberStyles.Float, Culture, out var actualStart) ||
-                            !double.TryParse(fields[2], NumberStyles.Float, Culture, out var actualEnd) ||
-                            (index != 0 && Math.Abs(actualStart - expectedStart) > 0.1) ||
-                            Math.Abs(actualEnd - expectedEnd) > 0.1)
-                            throw new InvalidOperationException($"Native segment {index} does not match the VOD index: {line}; expected {expectedStart:F6}-{expectedEnd:F6}");
-                    }
-                    // FFmpeg writes the CSV before closing its segment file. On Windows, wait for
-                    // exclusive access before publishing; otherwise File.Move can race the muxer.
-                    while (File.Exists(temp))
-                    {
-                        token.ThrowIfCancellationRequested();
-                        try { using var closed = File.Open(temp, FileMode.Open, FileAccess.Read, FileShare.None); break; }
-                        catch (IOException) { await Task.Delay(5, token); }
-                    }
-                    lock (_sync)
-                    {
-                        if (_disposed || generation != _generation || token.IsCancellationRequested) return;
-                        _runNext = Math.Max(first, index + 1);
-                        if (index >= first && File.Exists(temp))
-                        {
-                            if (new FileInfo(temp).Length > MaxCachedBytes)
-                                throw new InvalidOperationException("Native segment exceeds the session cache byte limit");
-                            File.Move(temp, SegPath(index), true);
-                            _cached[index] = DateTimeOffset.UtcNow;
-                            _selectedEncoder = profile;
-                            TrimCache(index);
-                            published = true;
-                        }
-                        else TryDelete(temp);
-                        SetSuspended(_paused || _runNext > _demand);
-                    }
-                }
-                await process.WaitForExitAsync(token);
-                var error = await stderr;
-                if (!string.IsNullOrWhiteSpace(error))
-                    _log.LogWarning("FFmpeg media {Id} encoder {Encoder} exit {ExitCode}: {Error}",
-                        MediaFileId, profile, process.ExitCode, error.Length > 4000 ? error[^4000..] : error);
-                if (process.ExitCode == 0 || published) return;
-            }
-            catch (OperationCanceledException) { return; }
-            finally
-            {
-                Kill(process);
+                    RedirectStandardError = true, RedirectStandardOutput = true,
+                    UseShellExecute = false, CreateNoWindow = true
+                };
+                _log.LogInformation("FFmpeg media {Id} starting encoder {Encoder}, audio {Audio}, requested segment {First}, generation {Generation}", MediaFileId, profile, _audioOrdinal, first, generation);
+                var origin = _plan.CopyVideo ? await ReadSeekOriginAsync(first, token) : _boundaries![Math.Max(0, first - 1)];
+                foreach (var arg in BuildArgs(first, output, profile, origin)) psi.ArgumentList.Add(arg);
+                token.ThrowIfCancellationRequested();
+                using var process = Process.Start(psi) ?? throw new InvalidOperationException("ffmpeg could not start");
                 lock (_sync)
                 {
-                    if (ReferenceEquals(_activeProcess, process)) { _activeProcess = null; _suspended = false; }
+                    if (token.IsCancellationRequested || _disposed) { Kill(process); return; }
+                    _activeProcess = process;
+                    _suspended = false;
+                    SetSuspended(_paused || _demand < first);
                 }
-                if (Directory.Exists(WorkingDirectory))
-                    foreach (var file in Directory.EnumerateFiles(WorkingDirectory, $"g{generation}-{runId}-*.tmp.ts")) TryDelete(file);
+                using var registration = token.Register(() => Kill(process));
+                var stderr = ReadStderrTailAsync(process.StandardError);
+                using var monitorCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+                var monitor = MonitorOutputSizeAsync(process, $"g{generation}-{runId}-*.tmp.ts", monitorCancellation.Token);
+                var published = false;
+                try
+                {
+                    while (await process.StandardOutput.ReadLineAsync(token) is { } line)
+                    {
+                        var fields = line.Split(',');
+                        if (fields.Length < 3) continue;
+                        var temp = Path.Combine(WorkingDirectory, fields[0].Trim('"'));
+                        _log.LogDebug("FFmpeg media {Id} completed native segment {Csv}", MediaFileId, line);
+                        var name = Path.GetFileName(temp);
+                        var number = name.Split('-').Last().Split('.')[0];
+                        if (!int.TryParse(number, out var index)) continue;
+                        if (index >= first && index < _boundaries!.Length - 1)
+                        {
+                            var expectedStart = _boundaries[index] + (_plan.CopyVideo ? _sourceFirstKeyframe : 0);
+                            var expectedEnd = _boundaries[index + 1] + (_plan.CopyVideo ? _sourceFirstKeyframe : 0);
+                            if (!double.TryParse(fields[1], NumberStyles.Float, Culture, out var actualStart) ||
+                                !double.TryParse(fields[2], NumberStyles.Float, Culture, out var actualEnd) ||
+                                (index != 0 && Math.Abs(actualStart - expectedStart) > 0.1) ||
+                                Math.Abs(actualEnd - expectedEnd) > 0.1)
+                                throw new InvalidOperationException($"Native segment {index} does not match the VOD index: {line}; expected {expectedStart:F6}-{expectedEnd:F6}");
+                        }
+                        // FFmpeg writes the CSV before closing its segment file. On Windows, wait for
+                        // exclusive access before publishing; otherwise File.Move can race the muxer.
+                        while (File.Exists(temp))
+                        {
+                            token.ThrowIfCancellationRequested();
+                            try { using var closed = File.Open(temp, FileMode.Open, FileAccess.Read, FileShare.None); break; }
+                            catch (IOException) { await Task.Delay(5, token); }
+                        }
+                        lock (_sync)
+                        {
+                            if (_disposed || generation != _generation || token.IsCancellationRequested) return;
+                            _runNext = Math.Max(first, index + 1);
+                            if (index >= first && File.Exists(temp))
+                            {
+                                if (new FileInfo(temp).Length > MaxCachedBytes)
+                                    throw new InvalidOperationException("Native segment exceeds the session cache byte limit");
+                                File.Move(temp, SegPath(index), true);
+                                _cached[index] = DateTimeOffset.UtcNow;
+                                _selectedEncoder = profile;
+                                TrimCache(index);
+                                published = true;
+                            }
+                            else TryDelete(temp);
+                            SetSuspended(_paused || _runNext > _demand);
+                        }
+                    }
+                    await process.WaitForExitAsync(token);
+                    var error = await stderr;
+                    if (process.ExitCode != 0 || !string.IsNullOrWhiteSpace(error))
+                        _log.LogWarning("FFmpeg media {Id} encoder {Encoder} exit {ExitCode}: {Error}",
+                            MediaFileId, profile, process.ExitCode, error.Length > 4000 ? error[^4000..] : error);
+                    if (process.ExitCode == 0 || published) return;
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+                finally
+                {
+                    monitorCancellation.Cancel();
+                    Kill(process);
+                    await monitor;
+                    lock (_sync)
+                    {
+                        if (ReferenceEquals(_activeProcess, process)) { _activeProcess = null; _suspended = false; }
+                    }
+                    if (Directory.Exists(WorkingDirectory))
+                        foreach (var file in Directory.EnumerateFiles(WorkingDirectory, $"g{generation}-{runId}-*.tmp.ts")) TryDelete(file);
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+            catch (Exception ex)
+            {
+                _log.LogError(ex, "FFmpeg media {Id} requested segment {Segment}, encoder {Encoder} failed",
+                    MediaFileId, first, profile);
+                return;
             }
         }
+    }
+
+    private async Task MonitorOutputSizeAsync(Process process, string pattern, CancellationToken token)
+    {
+        try
+        {
+            while (!process.HasExited)
+            {
+                await Task.Delay(100, token);
+                foreach (var path in Directory.EnumerateFiles(WorkingDirectory, pattern))
+                {
+                    if (!File.Exists(path) || new FileInfo(path).Length <= MaxCachedBytes) continue;
+                    _log.LogError("FFmpeg media {Id} exceeded the {Limit} byte limit for an incomplete segment", MediaFileId, MaxCachedBytes);
+                    Kill(process);
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (IOException) when (token.IsCancellationRequested || !Directory.Exists(WorkingDirectory)) { }
     }
 
     private static async Task<string> ReadStderrTailAsync(StreamReader reader)
@@ -540,6 +574,43 @@ public sealed class TranscodeSession : IDisposable
         };
     }
 
+    private string BuildToneMappingFilter()
+    {
+        // Never reinterpret explicit color metadata as limited-range BT.2020 YUV.
+        static string? Known(string? value) => string.IsNullOrWhiteSpace(value) || value == "unknown" ? null : value.ToLowerInvariant();
+        var transfer = Known(_probe?.ColorTransfer) switch
+        {
+            "smpte2084" => "smpte2084", "arib-std-b67" => "arib-std-b67",
+            var value => throw new NotSupportedException($"HDR transfer '{value}' is unsupported")
+        };
+        var primaries = Known(_probe?.ColorPrimaries) switch
+        {
+            null => "bt2020",
+            "bt2020" or "bt709" or "smpte432" or "smpte431" or "smpte170m" or "smpte240m" or "bt470bg" or "bt470m" => Known(_probe?.ColorPrimaries)!,
+            var value => throw new NotSupportedException($"HDR primaries '{value}' are unsupported")
+        };
+        var format = _probe?.PixelFormat?.ToLowerInvariant() ?? "";
+        var rgb = format.StartsWith("gbr") || format.StartsWith("rgb") || format.StartsWith("bgr") || format.StartsWith("rgba") || format.StartsWith("bgra");
+        var matrix = Known(_probe?.ColorSpace) switch
+        {
+            null => rgb ? "gbr" : "bt2020nc",
+            "gbr" or "rgb" => "gbr",
+            "bt2020nc" or "bt2020c" or "bt709" or "smpte170m" or "smpte240m" or "bt470bg" or "fcc" => Known(_probe?.ColorSpace)!,
+            var value => throw new NotSupportedException($"HDR matrix '{value}' is unsupported")
+        };
+        if (rgb && matrix != "gbr") throw new NotSupportedException("RGB HDR pixels contradict the declared YUV matrix");
+        var range = Known(_probe?.ColorRange) switch
+        {
+            null => rgb || format.StartsWith("yuvj") ? "full" : "limited",
+            "tv" or "mpeg" or "limited" => "limited",
+            "pc" or "jpeg" or "full" => "full",
+            var value => throw new NotSupportedException($"HDR range '{value}' is unsupported")
+        };
+        if (rgb && range != "full") throw new NotSupportedException("Limited-range RGB HDR input is unsupported");
+        return $"zscale=tin={transfer}:pin={primaries}:min={matrix}:rin={range}:t=linear:p={primaries}:m=gbr:r=full:npl=100," +
+            "format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
+    }
+
     private IEnumerable<string> BuildArgs(int first, string output, string encoder, double origin)
     {
         yield return "-hide_banner"; yield return "-loglevel"; yield return "warning";
@@ -574,7 +645,7 @@ public sealed class TranscodeSession : IDisposable
             if (_plan.RequiresToneMapping)
             {
                 yield return "-vf";
-                yield return $"zscale=tin={(_probe?.ColorTransfer == "arib-std-b67" ? "arib-std-b67" : "smpte2084")}:pin=bt2020:min=bt2020nc:rin=tv:t=linear:p=bt2020:m=gbr:r=full:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
+                yield return BuildToneMappingFilter();
                 yield return "-color_primaries"; yield return "bt709";
                 yield return "-color_trc"; yield return "bt709";
                 yield return "-colorspace"; yield return "bt709";

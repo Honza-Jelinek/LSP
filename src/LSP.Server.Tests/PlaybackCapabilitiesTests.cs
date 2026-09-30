@@ -14,13 +14,15 @@ public sealed class PlaybackCapabilitiesTests
         var probe = FfprobeService.ParseProbeJson("""
             {"streams":[{"codec_type":"video","codec_name":"h264","profile":"High 10",
             "pix_fmt":"yuv420p10le","bits_per_raw_sample":"10","color_transfer":"smpte2084",
-            "color_primaries":"bt2020","width":1920,"height":1080}]}
+            "color_primaries":"bt2020","color_space":"bt2020nc","color_range":"pc","width":1920,"height":1080}]}
             """);
         Assert.Equal("High 10", probe.VideoProfile);
         Assert.Equal("yuv420p10le", probe.PixelFormat);
         Assert.Equal(10, probe.VideoBitDepth);
         Assert.Equal("smpte2084", probe.ColorTransfer);
         Assert.Equal("bt2020", probe.ColorPrimaries);
+        Assert.Equal("bt2020nc", probe.ColorSpace);
+        Assert.Equal("pc", probe.ColorRange);
         Assert.True(probe.IsHdr);
     }
 
