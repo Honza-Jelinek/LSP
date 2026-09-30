@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 Set-Location $projectRoot
 
-$version = if ($env:LSP_INSTALLER_VERSION) { $env:LSP_INSTALLER_VERSION } else { "0.1.1" }
+$version = if ($env:LSP_INSTALLER_VERSION) { $env:LSP_INSTALLER_VERSION } else { "0.1.2" }
 $publishDir = Join-Path $projectRoot "artifacts\publish\LSP"
 $installerDir = Join-Path $projectRoot "artifacts\installer"
 $ffmpegDir = if ($env:LSP_FFMPEG_DIRECTORY) { $env:LSP_FFMPEG_DIRECTORY } else { Join-Path $projectRoot "tools\ffmpeg\win-x64" }

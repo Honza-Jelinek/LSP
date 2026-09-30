@@ -42,10 +42,11 @@ public static class LspServer
         // běžící instance drží zamčený exe → build selže/přeskočí se → spustí se starý výstup).
         var assemblyPath = typeof(LspServer).Assembly.Location;
         var buildStamp = File.GetLastWriteTime(assemblyPath);
+        var version = typeof(LspServer).Assembly.GetName().Version?.ToString();
         app.Services.GetRequiredService<ILoggerFactory>()
             .CreateLogger("LSP.Server")
-            .LogInformation("LSP.Server start — build z {BuildStamp:dd.MM.yyyy HH:mm:ss} ({Path})",
-                buildStamp, assemblyPath);
+            .LogInformation("LSP.Server {Version} start — build z {BuildStamp:dd.MM.yyyy HH:mm:ss} ({Path})",
+                version, buildStamp, assemblyPath);
 
         using (var scope = app.Services.CreateScope())
         {
@@ -82,6 +83,7 @@ public static class LspServer
             status = "ok",
             time = DateTimeOffset.Now,
             build = buildStamp,
+            version,
         }));
 
         app.MapLibraryEndpoints();
