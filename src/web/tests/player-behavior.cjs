@@ -74,6 +74,8 @@ function harness({ nextEpisode = null, showNext = false, hls = false, holdPause 
       if (name === 'react') return react
       if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx }
       if (name === 'hls.js') return HlsFake
+      if (name === 'hls.js/dist/hls.worker.js?url') return '/assets/hls.worker.js'
+      if (name === '../playbackDiagnostics') return { capturePlayback: () => () => {} }
       if (name === '../api') return { api }
       if (name === '../photino') return { getPhotino: () => null, setNativeFullscreen() {} }
       return new Proxy({}, { get: (_, key) => String(key) })

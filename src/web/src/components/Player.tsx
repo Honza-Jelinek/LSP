@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Hls from 'hls.js'
+import hlsWorkerUrl from 'hls.js/dist/hls.worker.js?url'
+import { capturePlayback } from '../playbackDiagnostics'
 import { Box, Button, Chip, CircularProgress, Divider, IconButton, ListItemText, ListSubheader, Menu, MenuItem, Slider, Typography } from '@mui/material'
 import ArrowBackIcon from '@mui/icons-material/ArrowBack'
 import CheckIcon from '@mui/icons-material/Check'
@@ -88,10 +90,12 @@ export function Player({ mediaFileId, title, fromStart, onClose, onPlayNext, onP
   const [selectedAudioOrdinal, setSelectedAudioOrdinal] = useState<number | null>(null)
   const [selectedSubtitleId, setSelectedSubtitleId] = useState<string | null>(null)
   const [trackMenuAnchor, setTrackMenuAnchor] = useState<HTMLElement | null>(null)
+  const [seekPreview, setSeekPreview] = useState<number | null>(null)
 
   useEffect(() => {
     setSelectedAudioOrdinal(null)
     setSelectedSubtitleId(null)
+    setSeekPreview(null)
     resumeTo.current = null
     playWhenReady.current = true
     cancelledAutoplay.current = false
@@ -188,6 +192,7 @@ export function Player({ mediaFileId, title, fromStart, onClose, onPlayNext, onP
   // Načti info o streamu a napoj zdroj (direct = src, hls = hls.js).
   useEffect(() => {
     let hls: Hls | null = null
+    let stopDiagnostics: (() => void) | undefined
     let cancelled = false
     let heartbeatQueue = Promise.resolve()
     const sendHeartbeat = (paused: boolean, position: number) => {
@@ -228,16 +233,24 @@ export function Player({ mediaFileId, title, fromStart, onClose, onPlayNext, onP
         if (streamInfo.mode === 'hls' && Hls.isSupported()) {
           hls = new Hls({
             enableWorker: true,
-            // Segment se na serveru může (re)generovat (seek/transkód) – dej mu čas, nehlas timeout hned.
-            fragLoadingTimeOut: 60000,
-            fragLoadingMaxRetry: 8,
+            workerPath: hlsWorkerUrl,
+            // Keep time for on-demand transcoding, but bound retries for a broken source.
+            fragLoadPolicy: { default: {
+              maxTimeToFirstByteMs: 60000,
+              maxLoadTimeMs: 60000,
+              timeoutRetry: { maxNumRetry: 2, retryDelayMs: 1000, maxRetryDelayMs: 4000 },
+              errorRetry: { maxNumRetry: 2, retryDelayMs: 1000, maxRetryDelayMs: 4000 },
+            } },
             maxBufferLength: 30,
           })
           activeHls.current = hls
+          stopDiagnostics = capturePlayback(hls, video, mediaFileId, session)
           hls.loadSource(streamInfo.url)
           hls.attachMedia(video)
           hls.on(Hls.Events.ERROR, (_e, data) => {
-            if (data.fatal) setError(`Chyba přehrávání: ${data.type}`)
+            if (data.fatal) setError(data.type === Hls.ErrorTypes.NETWORK_ERROR
+              ? 'Stream se nepodařilo načíst. Zkuste přehrávání znovu.'
+              : 'Video nelze přehrát. Zkuste přehrávání znovu.')
           })
         } else {
           // Direct play, nebo nativní HLS (Safari).
@@ -252,6 +265,7 @@ export function Player({ mediaFileId, title, fromStart, onClose, onPlayNext, onP
       window.clearInterval(heartbeatTimer)
       window.removeEventListener('pagehide', onPageHide)
       savePosition(videoAtStart, true)
+      stopDiagnostics?.()
       hls?.destroy()
       if (activeHls.current === hls) activeHls.current = null
       hlsLoadingPaused.current = false
@@ -627,11 +641,13 @@ export function Player({ mediaFileId, title, fromStart, onClose, onPlayNext, onP
         <Box sx={{ px: 2, pb: 1.5, background: 'linear-gradient(to top, rgba(0,0,0,0.8), transparent)' }}>
           {/* Seek slider */}
           <Slider
-            value={current}
+            value={seekPreview ?? current}
             max={duration || 1}
-            onChange={(_e, v) => {
+            onChange={(_e, v) => setSeekPreview(v as number)}
+            onChangeCommitted={(_e, v) => {
               const video = videoRef.current
               if (video && progressReady.current && metadataReady.current && !resumeSeekPending.current) video.currentTime = v as number
+              setSeekPreview(null)
             }}
             sx={{
               color: 'primary.main', height: 4, p: '4px 0',
