@@ -1,11 +1,12 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
 
 namespace LSP.Server.Media;
 
-/// <summary>On-demand VOD segments. Each request addresses a real time interval; no process runs beyond it.</summary>
+/// <summary>Demand-controlled continuous native segmentation, with bounded cache and a suspended encoder between requests.</summary>
 public sealed class TranscodeSession : IDisposable
 {
     public const double SegmentSeconds = 4;
@@ -32,9 +33,16 @@ public sealed class TranscodeSession : IDisposable
     private readonly Dictionary<int, DateTimeOffset> _cached = new();
     private CancellationTokenSource _generationCancellation = new();
     private Process? _activeProcess;
+    private Task? _runTask;
+    private CancellationTokenSource? _runCancellation;
+    private int _runNext = -1;
+    private int _runEpoch;
+    private int _demand = -1;
+    private bool _suspended;
     private Task<double[]>? _boundaryTask;
     private double[]? _boundaries;
     private double _sourceFirstKeyframe;
+    private double _transcodeFirstPts;
     private int _audioOrdinal;
     private int _generation;
     private bool _disposed;
@@ -85,6 +93,7 @@ public sealed class TranscodeSession : IDisposable
             else if (!paused && _paused)
                 _resumeSignal.TrySetResult();
             _paused = paused;
+            SetSuspended(paused || _demand < _runNext);
             Touch();
         }
     }
@@ -122,10 +131,10 @@ public sealed class TranscodeSession : IDisposable
         var target = Math.Max(1, (int)Math.Ceiling(boundaries.Zip(boundaries.Skip(1), (a, b) => b - a).Max()));
         var sb = new StringBuilder("#EXTM3U\n#EXT-X-VERSION:3\n");
         sb.Append("#EXT-X-TARGETDURATION:").Append(target).Append('\n');
-        sb.Append("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+        sb.Append("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n");
         for (var i = 0; i < boundaries.Length - 1; i++)
         {
-            sb.Append("#EXTINF:").Append((boundaries[i + 1] - boundaries[i]).ToString("F6", Culture))
+            sb.Append("#EXT-X-DISCONTINUITY\n#EXTINF:").Append((boundaries[i + 1] - boundaries[i]).ToString("F6", Culture))
                 .Append(",\nseg").Append(i.ToString("D5", Culture)).Append(".ts\n");
         }
         return sb.Append("#EXT-X-ENDLIST\n").ToString();
@@ -134,6 +143,18 @@ public sealed class TranscodeSession : IDisposable
     public async Task<string?> GetSegmentAsync(int index, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
+        while (true)
+        {
+            Task? resume;
+            lock (_sync)
+            {
+                if (_disposed) return null;
+                if (_cached.ContainsKey(index) && File.Exists(SegPath(index))) { Touch(); return SegPath(index); }
+                resume = _paused ? _resumeSignal.Task : null;
+            }
+            if (resume is null) break;
+            await resume.WaitAsync(ct);
+        }
         var boundaries = await GetBoundariesAsync(ct);
         if (index < 0 || index >= boundaries.Length - 1) return null;
         PendingWork work;
@@ -145,7 +166,7 @@ public sealed class TranscodeSession : IDisposable
                 if (_disposed) return null;
                 Touch();
                 var path = SegPath(index);
-                if (File.Exists(path))
+                if (_cached.ContainsKey(index) && File.Exists(path))
                 {
                     _cached[index] = DateTimeOffset.UtcNow;
                     return path;
@@ -219,14 +240,27 @@ public sealed class TranscodeSession : IDisposable
         }
         else
         {
-            var count = Math.Max(1, (int)Math.Ceiling(TotalDuration / SegmentSeconds));
-            result = Enumerable.Range(0, count + 1).Select(i => Math.Min(i * SegmentSeconds, TotalDuration)).ToArray();
+            // Force cuts on actual presentation timestamps, including VFR and fractional frame rates.
+            // Scanning packets indexes the source without decoding or encoding the full movie.
+            var frames = await ReadKeyframesAsync(token, keysOnly: false);
+            if (frames.Count == 0) throw new InvalidOperationException("Video has no presentation timestamp index");
+            _transcodeFirstPts = frames[0];
+            var points = new List<double> { 0 };
+            var target = SegmentSeconds;
+            foreach (var pts in frames)
+            {
+                if (pts + 0.000001 < target || pts >= TotalDuration - 0.05) continue;
+                points.Add(pts);
+                target += SegmentSeconds;
+            }
+            points.Add(TotalDuration);
+            result = points.ToArray();
         }
         lock (_sync) { if (!_disposed) _boundaries = result; }
         return result;
     }
 
-    private async Task<List<double>> ReadKeyframesAsync(CancellationToken ct)
+    private async Task<List<double>> ReadKeyframesAsync(CancellationToken ct, bool keysOnly = true)
     {
         var psi = new ProcessStartInfo(_ffprobePath)
         {
@@ -243,7 +277,7 @@ public sealed class TranscodeSession : IDisposable
         while (await process.StandardOutput.ReadLineAsync(ct) is { } line)
         {
             var fields = line.Split(',', 3);
-            if (fields.Length >= 2 && fields[1].Contains('K') &&
+            if (fields.Length >= 2 && (!keysOnly || fields[1].Contains('K')) &&
                 double.TryParse(fields[0], NumberStyles.Float, Culture, out var pts) && double.IsFinite(pts))
                 keyframes.Add(pts);
         }
@@ -257,41 +291,42 @@ public sealed class TranscodeSession : IDisposable
     private async Task<string?> ProduceAsync(int index, double start, double end, int generation,
         PendingWork work, CancellationToken token)
     {
+        int epoch;
         try
         {
             await _encoderGate.WaitAsync(token);
             try
             {
-                var profiles = _plan.CopyVideo ? new[] { "copy" } : EncoderProfiles();
-                foreach (var profile in profiles)
+                lock (_sync)
                 {
-                    token.ThrowIfCancellationRequested();
-                    var temp = Path.Combine(WorkingDirectory, $"g{generation}-s{index:D5}-{Guid.NewGuid():N}.tmp.ts");
-                    try
+                    if (_disposed || generation != _generation) return null;
+                    if (_runTask is null || _runTask.IsCompleted || index < _runNext || index > _runNext + 2)
                     {
-                        var ok = await RunFfmpegAsync(BuildArgs(start, end, temp, profile), token);
-                        if (!ok || !File.Exists(temp) || new FileInfo(temp).Length == 0)
-                        {
-                            _log.LogWarning("Encoder {Encoder} failed for media {Id}; trying fallback", profile, MediaFileId);
-                            continue;
-                        }
-                        lock (_sync)
-                        {
-                            if (_disposed || generation != _generation) return null;
-                            var path = SegPath(index);
-                            File.Move(temp, path, overwrite: true);
-                            _cached[index] = DateTimeOffset.UtcNow;
-                            _selectedEncoder = profile;
-                            TrimCache(index);
-                            return path;
-                        }
+                        StopRun();
+                        _runNext = index;
+                        _demand = index;
+                        _runCancellation = CancellationTokenSource.CreateLinkedTokenSource(_generationCancellation.Token);
+                        var first = _runNext;
+                        var cancellation = _runCancellation.Token;
+                        _runTask = Task.Run(() => GuardedRunSegmentsAsync(first, generation, cancellation));
                     }
-                    catch (OperationCanceledException) { return null; }
-                    finally { TryDelete(temp); }
+                    else _demand = Math.Max(_demand, index);
+                    SetSuspended(_paused);
+                    epoch = _runEpoch;
                 }
-                return null;
             }
             finally { _encoderGate.Release(); }
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                lock (_sync)
+                {
+                    if (_disposed || generation != _generation || epoch != _runEpoch) return null;
+                    if (_cached.ContainsKey(index)) return SegPath(index);
+                    if (_runTask is { IsCompleted: true }) return null;
+                }
+                await Task.Delay(10, token);
+            }
         }
         catch (OperationCanceledException) { return null; }
         finally
@@ -300,9 +335,184 @@ public sealed class TranscodeSession : IDisposable
             {
                 if (_pending.TryGetValue(index, out var current) && ReferenceEquals(current, work))
                     _pending.Remove(index);
+                _demand = _pending.Where(p => p.Value.Waiters > 0).Select(p => p.Key).DefaultIfEmpty(-1).Max();
+                SetSuspended(_paused || _runNext > _demand);
             }
             work.Cancellation.Dispose();
         }
+    }
+
+    private async Task GuardedRunSegmentsAsync(int first, int generation, CancellationToken token)
+    {
+        try { await RunSegmentsAsync(first, generation, token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex) { _log.LogError(ex, "FFmpeg media {Id} failed producing segment {Segment}", MediaFileId, first); }
+    }
+
+    private async Task RunSegmentsAsync(int first, int generation, CancellationToken token)
+    {
+        foreach (var profile in _plan.CopyVideo ? new[] { "copy" } : EncoderProfiles())
+        {
+            var runId = Guid.NewGuid().ToString("N");
+            var output = Path.Combine(WorkingDirectory, $"g{generation}-{runId}-%05d.tmp.ts");
+            var psi = new ProcessStartInfo(_ffmpegPath)
+            {
+                RedirectStandardError = true, RedirectStandardOutput = true,
+                UseShellExecute = false, CreateNoWindow = true
+            };
+            _log.LogInformation("FFmpeg media {Id} starting encoder {Encoder}, audio {Audio}, requested segment {First}, generation {Generation}", MediaFileId, profile, _audioOrdinal, first, generation);
+            var origin = _plan.CopyVideo ? await ReadSeekOriginAsync(first, token) : first <= 1 ? _transcodeFirstPts : _boundaries![first - 1];
+            foreach (var arg in BuildArgs(first, output, profile, origin)) psi.ArgumentList.Add(arg);
+            token.ThrowIfCancellationRequested();
+            using var process = Process.Start(psi) ?? throw new InvalidOperationException("ffmpeg could not start");
+            lock (_sync)
+            {
+                if (token.IsCancellationRequested || _disposed) { Kill(process); return; }
+                _activeProcess = process;
+                _suspended = false;
+                SetSuspended(_paused);
+            }
+            using var registration = token.Register(() => Kill(process));
+            var stderr = ReadStderrTailAsync(process.StandardError);
+            var published = false;
+            try
+            {
+                while (await process.StandardOutput.ReadLineAsync(token) is { } line)
+                {
+                    var fields = line.Split(',');
+                    if (fields.Length < 3) continue;
+                    var temp = Path.Combine(WorkingDirectory, fields[0].Trim('"'));
+                    _log.LogDebug("FFmpeg media {Id} completed native segment {Csv}", MediaFileId, line);
+                    var name = Path.GetFileName(temp);
+                    var number = name.Split('-').Last().Split('.')[0];
+                    if (!int.TryParse(number, out var index)) continue;
+                    if (index >= first && index < _boundaries!.Length - 1)
+                    {
+                        var expectedStart = _boundaries[index] + (_plan.CopyVideo ? _sourceFirstKeyframe : 0);
+                        var expectedEnd = _boundaries[index + 1] + (_plan.CopyVideo ? _sourceFirstKeyframe : 0);
+                        if (!double.TryParse(fields[1], NumberStyles.Float, Culture, out var actualStart) ||
+                            !double.TryParse(fields[2], NumberStyles.Float, Culture, out var actualEnd) ||
+                            (index != 0 && Math.Abs(actualStart - expectedStart) > 0.1) ||
+                            Math.Abs(actualEnd - expectedEnd) > 0.1)
+                            throw new InvalidOperationException($"Native segment {index} does not match the VOD index: {line}; expected {expectedStart:F6}-{expectedEnd:F6}");
+                    }
+                    // FFmpeg writes the CSV before closing its segment file. On Windows, wait for
+                    // exclusive access before publishing; otherwise File.Move can race the muxer.
+                    while (File.Exists(temp))
+                    {
+                        token.ThrowIfCancellationRequested();
+                        try { using var closed = File.Open(temp, FileMode.Open, FileAccess.Read, FileShare.None); break; }
+                        catch (IOException) { await Task.Delay(5, token); }
+                    }
+                    lock (_sync)
+                    {
+                        if (_disposed || generation != _generation || token.IsCancellationRequested) return;
+                        _runNext = Math.Max(first, index + 1);
+                        if (index >= first && File.Exists(temp))
+                        {
+                            File.Move(temp, SegPath(index), true);
+                            _cached[index] = DateTimeOffset.UtcNow;
+                            _selectedEncoder = profile;
+                            TrimCache(index);
+                            published = true;
+                        }
+                        else TryDelete(temp);
+                        SetSuspended(_paused || _runNext > _demand);
+                    }
+                }
+                await process.WaitForExitAsync(token);
+                var error = await stderr;
+                if (!string.IsNullOrWhiteSpace(error))
+                    _log.LogWarning("FFmpeg media {Id} encoder {Encoder} exit {ExitCode}: {Error}",
+                        MediaFileId, profile, process.ExitCode, error.Length > 4000 ? error[^4000..] : error);
+                if (process.ExitCode == 0 || published) return;
+            }
+            catch (OperationCanceledException) { return; }
+            finally
+            {
+                Kill(process);
+                lock (_sync)
+                {
+                    if (ReferenceEquals(_activeProcess, process)) { _activeProcess = null; _suspended = false; }
+                }
+                if (Directory.Exists(WorkingDirectory))
+                    foreach (var file in Directory.EnumerateFiles(WorkingDirectory, $"g{generation}-{runId}-*.tmp.ts")) TryDelete(file);
+            }
+        }
+    }
+
+    private static async Task<string> ReadStderrTailAsync(StreamReader reader)
+    {
+        var tail = new StringBuilder();
+        var buffer = new char[1024];
+        int count;
+        while ((count = await reader.ReadAsync(buffer)) > 0)
+        {
+            tail.Append(buffer, 0, count);
+            if (tail.Length > 4000) tail.Remove(0, tail.Length - 4000);
+        }
+        return tail.ToString();
+    }
+
+    // Suspend only this session's child. No encoder or file output continues while paused.
+    private void SetSuspended(bool suspend)
+    {
+        var process = _activeProcess;
+        if (process is null || _suspended == suspend) return;
+        try
+        {
+            if (process.HasExited) return;
+            if (OperatingSystem.IsWindows())
+            {
+                var status = suspend ? NtSuspendProcess(process.Handle) : NtResumeProcess(process.Handle);
+                if (status != 0) throw new InvalidOperationException($"Cannot control FFmpeg process: NTSTATUS {status:X}");
+            }
+            else if (OperatingSystem.IsLinux())
+            {
+                if (SendSignal(process.Id, suspend ? 19 : 18) != 0)
+                    throw new InvalidOperationException("Cannot control FFmpeg process");
+            }
+            else throw new PlatformNotSupportedException("Bounded segment encoding requires process suspension");
+            _suspended = suspend;
+        }
+        catch (InvalidOperationException) when (process.HasExited) { }
+    }
+
+    [DllImport("ntdll.dll")] private static extern int NtSuspendProcess(IntPtr process);
+    [DllImport("ntdll.dll")] private static extern int NtResumeProcess(IntPtr process);
+    [DllImport("libc", EntryPoint = "kill", SetLastError = true)] private static extern int SendSignal(int pid, int signal);
+
+    private void StopRun()
+    {
+        _runEpoch++;
+        _runCancellation?.Cancel();
+        Kill(_activeProcess);
+        _activeProcess = null;
+        _suspended = false;
+        _runCancellation?.Dispose();
+        _runCancellation = null;
+    }
+
+    private async Task<double> ReadSeekOriginAsync(int first, CancellationToken token)
+    {
+        var seek = Math.Max(0, _boundaries![Math.Max(0, first - 1)] + _sourceFirstKeyframe - 2);
+        var psi = new ProcessStartInfo(_ffprobePath)
+        {
+            RedirectStandardOutput = true, RedirectStandardError = true,
+            UseShellExecute = false, CreateNoWindow = true
+        };
+        foreach (var arg in new[] { "-v", "error", "-read_intervals", $"{seek.ToString("F6", Culture)}%+#1",
+                     "-select_streams", "v:0", "-show_packets", "-show_entries", "packet=pts_time", "-of", "csv=p=0", _sourcePath })
+            psi.ArgumentList.Add(arg);
+        using var process = Process.Start(psi)!;
+        using var registration = token.Register(() => Kill(process));
+        var output = process.StandardOutput.ReadToEndAsync(token);
+        var stderr = process.StandardError.ReadToEndAsync(token);
+        await process.WaitForExitAsync(token);
+        var line = (await output).Split('\n')[0].Split(',')[0];
+        if (process.ExitCode != 0 || !double.TryParse(line, NumberStyles.Float, Culture, out var pts))
+            throw new InvalidOperationException("Unable to determine native segment origin: " + await stderr);
+        return pts;
     }
 
     private string[] EncoderProfiles()
@@ -319,14 +529,16 @@ public sealed class TranscodeSession : IDisposable
         };
     }
 
-    private IEnumerable<string> BuildArgs(double start, double end, string output, string encoder)
+    private IEnumerable<string> BuildArgs(int first, string output, string encoder, double origin)
     {
         yield return "-hide_banner"; yield return "-loglevel"; yield return "warning";
-        yield return "-ss"; yield return (start + (_plan.CopyVideo ? _sourceFirstKeyframe : 0)).ToString("R", Culture);
+        var start = _boundaries![Math.Max(0, first - 1)] + (_plan.CopyVideo ? _sourceFirstKeyframe : 0);
+        yield return "-ss"; yield return Math.Max(0, start - 2).ToString("R", Culture);
+        yield return "-readrate"; yield return "8";
         yield return "-i"; yield return _sourcePath;
         // With -copyts FFmpeg interprets output -t against the absolute source PTS.
         // -to must therefore name the absolute boundary, including a nonzero first PTS.
-        yield return "-to"; yield return (end + (_plan.CopyVideo ? _sourceFirstKeyframe : 0)).ToString("R", Culture);
+        if (!_plan.CopyVideo) { yield return "-ss"; yield return start.ToString("R", Culture); }
         yield return "-map"; yield return "0:v:0";
         if (_probe?.AudioTracks.Count is not 0)
         {
@@ -344,6 +556,16 @@ public sealed class TranscodeSession : IDisposable
             var bitrate = pixels >= 3840L * 2160 ? "40M" : pixels >= 1920L * 1080 ? "20M" : "10M";
             yield return "-b:v"; yield return bitrate;
             yield return "-pix_fmt"; yield return "yuv420p";
+            yield return "-fps_mode"; yield return "passthrough";
+            yield return "-enc_time_base"; yield return "demux";
+            if (_plan.RequiresToneMapping)
+            {
+                yield return "-vf";
+                yield return "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
+                yield return "-color_primaries"; yield return "bt709";
+                yield return "-color_trc"; yield return "bt709";
+                yield return "-colorspace"; yield return "bt709";
+            }
             if (encoder == "h264_mf")
             {
                 yield return "-hw_encoding"; yield return "true";
@@ -355,38 +577,23 @@ public sealed class TranscodeSession : IDisposable
                 yield return "-rc_mode"; yield return "quality";
                 yield return "-profile:v"; yield return "high";
             }
-            yield return "-force_key_frames"; yield return "0";
+            yield return "-force_key_frames"; yield return string.Join(",", new[] { "0" }.Concat(_boundaries!.Skip(Math.Max(1, first)).SkipLast(1).Select(t => (t - start).ToString("F6", Culture))));
         }
         yield return "-copyts";
         yield return "-avoid_negative_ts"; yield return "disabled";
-        yield return "-f"; yield return "mpegts";
+        yield return "-f"; yield return "segment";
+        yield return "-segment_format"; yield return "mpegts";
+        yield return "-segment_format_options"; yield return "mpegts_copyts=1";
+        var cuts = _boundaries!.Skip(Math.Max(1, first)).SkipLast(1).Select(t => (t + (_plan.CopyVideo ? _sourceFirstKeyframe : 0) - origin).ToString("F6", Culture)).ToArray();
+        if (cuts.Length > 0) { yield return "-segment_times"; yield return string.Join(",", cuts); }
+        else { yield return "-segment_time"; yield return "864000"; }
+        if (!_plan.CopyVideo) { yield return "-output_ts_offset"; yield return start.ToString("R", Culture); }
+        yield return "-segment_time_delta"; yield return "0.001";
+        yield return "-segment_start_number"; yield return Math.Max(0, first - 1).ToString(Culture);
+        yield return "-segment_list"; yield return "pipe:1";
+        yield return "-segment_list_type"; yield return "csv";
+        yield return "-flush_packets"; yield return "1";
         yield return "-y"; yield return output;
-    }
-
-    private async Task<bool> RunFfmpegAsync(IEnumerable<string> args, CancellationToken token)
-    {
-        var psi = new ProcessStartInfo(_ffmpegPath)
-        {
-            RedirectStandardError = true, RedirectStandardOutput = true,
-            UseShellExecute = false, CreateNoWindow = true
-        };
-        foreach (var arg in args) psi.ArgumentList.Add(arg);
-        using var process = Process.Start(psi) ?? throw new InvalidOperationException("ffmpeg could not start");
-        lock (_sync) { if (_disposed) { Kill(process); return false; } _activeProcess = process; }
-        using var registration = token.Register(() => Kill(process));
-        try
-        {
-            var stderr = process.StandardError.ReadToEndAsync(token);
-            var stdout = process.StandardOutput.ReadToEndAsync(token);
-            await process.WaitForExitAsync(token);
-            await stdout;
-            var error = await stderr;
-            if (process.ExitCode != 0)
-                _log.LogWarning("FFmpeg media {Id} exited {Code}: {Error}", MediaFileId, process.ExitCode,
-                    error.Length > 1200 ? error[^1200..] : error);
-            return process.ExitCode == 0;
-        }
-        finally { lock (_sync) { if (ReferenceEquals(_activeProcess, process)) _activeProcess = null; } }
     }
 
     private void TrimCache(int current)
@@ -412,7 +619,7 @@ public sealed class TranscodeSession : IDisposable
     {
         _generation++;
         _generationCancellation.Cancel();
-        Kill(_activeProcess);
+        StopRun();
         _generationCancellation.Dispose();
         _generationCancellation = new CancellationTokenSource();
         _pending.Clear();
@@ -446,13 +653,13 @@ public sealed class TranscodeSession : IDisposable
 
     public void Dispose()
     {
-        Task<string?>[] pending;
+        Task[] pending;
         lock (_sync)
         {
             if (_disposed) return;
             _disposed = true;
             _resumeSignal.TrySetResult();
-            pending = _pending.Values.Select(p => p.Task).ToArray();
+            pending = _pending.Values.Select(p => (Task)p.Task).Concat(_runTask is null ? [] : new[] { _runTask }).ToArray();
             InvalidateGeneration(clearCache: true);
         }
         try { Task.WaitAll(pending, TimeSpan.FromSeconds(5)); }
@@ -460,3 +667,4 @@ public sealed class TranscodeSession : IDisposable
         try { Directory.Delete(WorkingDirectory, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 }
+
