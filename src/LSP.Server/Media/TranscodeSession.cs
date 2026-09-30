@@ -15,7 +15,7 @@ public sealed class TranscodeSession : IDisposable
     private static readonly CultureInfo Culture = CultureInfo.InvariantCulture;
 
     public int MediaFileId { get; }
-    public double TotalDuration { get; }
+    public double TotalDuration { get; private set; }
     public string WorkingDirectory { get; }
     public int TotalSegments => Math.Max(1, (_boundaries?.Length ?? (int)Math.Ceiling(TotalDuration / SegmentSeconds) + 1) - 1);
     public DateTimeOffset LastAccess { get; private set; } = DateTimeOffset.UtcNow;
@@ -43,6 +43,7 @@ public sealed class TranscodeSession : IDisposable
     private double[]? _boundaries;
     private double _sourceFirstKeyframe;
     private double _transcodeFirstPts;
+    private double _videoEnd;
     private int _audioOrdinal;
     private int _generation;
     private bool _disposed;
@@ -228,6 +229,7 @@ public sealed class TranscodeSession : IDisposable
                 throw new InvalidOperationException("H.264 stream has no accessible keyframe index; refusing an inaccurate HLS playlist.");
             var first = keyframes[0];
             _sourceFirstKeyframe = first;
+            TotalDuration = _videoEnd - first;
             var points = new List<double> { 0 };
             foreach (var pts in keyframes.Skip(1))
             {
@@ -245,10 +247,12 @@ public sealed class TranscodeSession : IDisposable
             var frames = await ReadKeyframesAsync(token, keysOnly: false);
             if (frames.Count == 0) throw new InvalidOperationException("Video has no presentation timestamp index");
             _transcodeFirstPts = frames[0];
+            TotalDuration = _videoEnd - frames[0];
             var points = new List<double> { 0 };
             var target = SegmentSeconds;
-            foreach (var pts in frames)
+            foreach (var rawPts in frames)
             {
+                var pts = rawPts - _transcodeFirstPts;
                 if (pts + 0.000001 < target || pts >= TotalDuration - 0.05) continue;
                 points.Add(pts);
                 target += SegmentSeconds;
@@ -268,7 +272,7 @@ public sealed class TranscodeSession : IDisposable
             UseShellExecute = false, CreateNoWindow = true
         };
         foreach (var arg in new[] { "-v", "error", "-select_streams", "v:0", "-show_packets",
-                     "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", _sourcePath })
+                     "-show_entries", "packet=pts_time,duration_time,flags", "-of", "csv=p=0", _sourcePath })
             psi.ArgumentList.Add(arg);
         using var process = Process.Start(psi) ?? throw new InvalidOperationException("ffprobe could not start");
         using var registration = ct.Register(() => Kill(process));
@@ -277,13 +281,18 @@ public sealed class TranscodeSession : IDisposable
         while (await process.StandardOutput.ReadLineAsync(ct) is { } line)
         {
             var fields = line.Split(',', 3);
-            if (fields.Length >= 2 && (!keysOnly || fields[1].Contains('K')) &&
+            if (fields.Length >= 3 &&
                 double.TryParse(fields[0], NumberStyles.Float, Culture, out var pts) && double.IsFinite(pts))
-                keyframes.Add(pts);
+            {
+                if (double.TryParse(fields[1], NumberStyles.Float, Culture, out var duration) && duration > 0)
+                    _videoEnd = Math.Max(_videoEnd, pts + duration);
+                if (!keysOnly || fields[2].Contains('K')) keyframes.Add(pts);
+            }
         }
         await process.WaitForExitAsync(ct);
         if (process.ExitCode != 0)
             throw new InvalidOperationException("ffprobe keyframe scan failed: " + await stderr);
+        if (_videoEnd <= 0) throw new InvalidOperationException("Video packets lack durations; refusing an inaccurate VOD index");
         keyframes.Sort();
         return keyframes.Distinct().ToList();
     }
@@ -361,7 +370,7 @@ public sealed class TranscodeSession : IDisposable
                 UseShellExecute = false, CreateNoWindow = true
             };
             _log.LogInformation("FFmpeg media {Id} starting encoder {Encoder}, audio {Audio}, requested segment {First}, generation {Generation}", MediaFileId, profile, _audioOrdinal, first, generation);
-            var origin = _plan.CopyVideo ? await ReadSeekOriginAsync(first, token) : first <= 1 ? _transcodeFirstPts : _boundaries![first - 1];
+            var origin = _plan.CopyVideo ? await ReadSeekOriginAsync(first, token) : _boundaries![Math.Max(0, first - 1)];
             foreach (var arg in BuildArgs(first, output, profile, origin)) psi.ArgumentList.Add(arg);
             token.ThrowIfCancellationRequested();
             using var process = Process.Start(psi) ?? throw new InvalidOperationException("ffmpeg could not start");
@@ -370,7 +379,7 @@ public sealed class TranscodeSession : IDisposable
                 if (token.IsCancellationRequested || _disposed) { Kill(process); return; }
                 _activeProcess = process;
                 _suspended = false;
-                SetSuspended(_paused);
+                SetSuspended(_paused || _demand < first);
             }
             using var registration = token.Register(() => Kill(process));
             var stderr = ReadStderrTailAsync(process.StandardError);
@@ -410,6 +419,8 @@ public sealed class TranscodeSession : IDisposable
                         _runNext = Math.Max(first, index + 1);
                         if (index >= first && File.Exists(temp))
                         {
+                            if (new FileInfo(temp).Length > MaxCachedBytes)
+                                throw new InvalidOperationException("Native segment exceeds the session cache byte limit");
                             File.Move(temp, SegPath(index), true);
                             _cached[index] = DateTimeOffset.UtcNow;
                             _selectedEncoder = profile;
@@ -532,7 +543,9 @@ public sealed class TranscodeSession : IDisposable
     private IEnumerable<string> BuildArgs(int first, string output, string encoder, double origin)
     {
         yield return "-hide_banner"; yield return "-loglevel"; yield return "warning";
-        var start = _boundaries![Math.Max(0, first - 1)] + (_plan.CopyVideo ? _sourceFirstKeyframe : 0);
+        var timelineStart = _boundaries![Math.Max(0, first - 1)];
+        var start = timelineStart + (_plan.CopyVideo ? _sourceFirstKeyframe : _transcodeFirstPts);
+        yield return "-seek_timestamp"; yield return "1";
         yield return "-ss"; yield return Math.Max(0, start - 2).ToString("R", Culture);
         yield return "-readrate"; yield return "8";
         yield return "-i"; yield return _sourcePath;
@@ -561,10 +574,11 @@ public sealed class TranscodeSession : IDisposable
             if (_plan.RequiresToneMapping)
             {
                 yield return "-vf";
-                yield return "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
+                yield return $"zscale=tin={(_probe?.ColorTransfer == "arib-std-b67" ? "arib-std-b67" : "smpte2084")}:pin=bt2020:min=bt2020nc:rin=tv:t=linear:p=bt2020:m=gbr:r=full:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
                 yield return "-color_primaries"; yield return "bt709";
                 yield return "-color_trc"; yield return "bt709";
                 yield return "-colorspace"; yield return "bt709";
+                yield return "-bsf:v"; yield return "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0";
             }
             if (encoder == "h264_mf")
             {
@@ -577,7 +591,7 @@ public sealed class TranscodeSession : IDisposable
                 yield return "-rc_mode"; yield return "quality";
                 yield return "-profile:v"; yield return "high";
             }
-            yield return "-force_key_frames"; yield return string.Join(",", new[] { "0" }.Concat(_boundaries!.Skip(Math.Max(1, first)).SkipLast(1).Select(t => (t - start).ToString("F6", Culture))));
+            yield return "-force_key_frames"; yield return string.Join(",", new[] { "0" }.Concat(_boundaries!.Skip(Math.Max(1, first)).SkipLast(1).Select(t => (t - timelineStart).ToString("F6", Culture))));
         }
         yield return "-copyts";
         yield return "-avoid_negative_ts"; yield return "disabled";
@@ -587,7 +601,7 @@ public sealed class TranscodeSession : IDisposable
         var cuts = _boundaries!.Skip(Math.Max(1, first)).SkipLast(1).Select(t => (t + (_plan.CopyVideo ? _sourceFirstKeyframe : 0) - origin).ToString("F6", Culture)).ToArray();
         if (cuts.Length > 0) { yield return "-segment_times"; yield return string.Join(",", cuts); }
         else { yield return "-segment_time"; yield return "864000"; }
-        if (!_plan.CopyVideo) { yield return "-output_ts_offset"; yield return start.ToString("R", Culture); }
+        if (!_plan.CopyVideo) { yield return "-output_ts_offset"; yield return timelineStart.ToString("R", Culture); }
         yield return "-segment_time_delta"; yield return "0.001";
         yield return "-segment_start_number"; yield return Math.Max(0, first - 1).ToString(Culture);
         yield return "-segment_list"; yield return "pipe:1";
@@ -667,4 +681,5 @@ public sealed class TranscodeSession : IDisposable
         try { Directory.Delete(WorkingDirectory, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 }
+
 

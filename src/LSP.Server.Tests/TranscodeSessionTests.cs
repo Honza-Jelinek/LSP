@@ -68,7 +68,7 @@ public sealed class TranscodeSessionTests
                 probe, Tool("ffprobe"));
             var playlist = await session.GetPlaylistAsync();
             Assert.Contains("#EXTINF:4.000000", playlist);
-            Assert.Contains("#EXTINF:1.000000", playlist);
+            Assert.Contains("#EXTINF:0.999000", playlist);
             session.PauseEncoding(true);
             Assert.Empty(Directory.EnumerateFiles(session.WorkingDirectory));
             var held = session.GetSegmentAsync(1);
@@ -241,6 +241,7 @@ public sealed class TranscodeSessionTests
             var first = await PacketTimes(files[0]!, "v:0");
             var second = await PacketTimes(files[1]!, "v:0");
             Assert.Empty(first.Intersect(second));
+            Assert.Empty((await PacketHashes(files[0]!, "v:0")).Intersect(await PacketHashes(files[1]!, "v:0")));
             var boundaries = playlist.Split('\n').Where(l => l.StartsWith("#EXTINF:"))
                 .Select(l => double.Parse(l[8..].TrimEnd(','), CultureInfo.InvariantCulture)).ToArray();
             Assert.InRange(first[0] - boundaries.Take(2).Sum(), -0.01, 0.1);
@@ -256,8 +257,11 @@ public sealed class TranscodeSessionTests
         finally { TryDelete(dir); }
     }
 
-    [Fact]
-    public async Task Real_bframe_eac3_episode_first_request_19_has_no_preroll_overlap()
+    [Theory]
+    [InlineData(2)]
+    [InlineData(19)]
+    [InlineData(100)]
+    public async Task Real_bframe_eac3_episode_first_request_has_no_preroll_overlap(int index)
     {
         if (ToolDirectory is null) return;
         const string input = "E:/_Filmy/Mr.Robot/Season 3/Mr_ Robot_S03E08_eps3_7_dont-delete-me_ko.mkv";
@@ -272,17 +276,183 @@ public sealed class TranscodeSessionTests
                 probe, Tool("ffprobe"));
             session.SetAudio(1);
             var playlist = await session.GetPlaylistAsync();
-            var files = new[] { await session.GetSegmentAsync(19), await session.GetSegmentAsync(20) };
+            var files = new[] { await session.GetSegmentAsync(index), await session.GetSegmentAsync(index + 1) };
             Assert.All(files, file => Assert.NotNull(file));
             var first = await PacketTimes(files[0]!, "v:0");
             var second = await PacketTimes(files[1]!, "v:0");
             Assert.Empty(first.Intersect(second));
+            Assert.Empty((await PacketHashes(files[0]!, "v:0")).Intersect(await PacketHashes(files[1]!, "v:0")));
             var boundaries = playlist.Split('\n').Where(l => l.StartsWith("#EXTINF:"))
                 .Select(l => double.Parse(l[8..].TrimEnd(','), CultureInfo.InvariantCulture)).ToArray();
-            Assert.InRange(first[0] - boundaries.Take(19).Sum(), -0.01, 0.2);
+            Assert.InRange(first[0] - boundaries.Take(index).Sum(), -0.001, 0.001);
+            Assert.InRange(first.Max() - boundaries.Take(index + 1).Sum(), -0.1, 0.001);
+            Assert.InRange((await PacketTimes(files[0]!, "a:0"))[0] - first[0], -0.1, 0.1);
             await AssertContinuousAudio(files);
         }
         finally { TryDelete(dir); }
+    }
+
+    [Theory]
+    [InlineData("30000/1001", false)]
+    [InlineData("60", false)]
+    [InlineData("60", true)]
+    public async Task Transcode_preserves_source_frames_and_native_boundaries(string rate, bool variable)
+    {
+        if (ToolDirectory is null) return;
+        var dir = NewDir();
+        try
+        {
+            var input = Path.Combine(dir, "motion.mkv");
+            var arguments = new List<string> { "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                $"testsrc2=size=160x90:rate={rate}:duration=9" };
+            if (variable) arguments.AddRange(["-vf", "select='if(lt(t,5),not(mod(n,2)),not(mod(n,3)))'"]);
+            arguments.AddRange(["-fps_mode", "passthrough", "-c:v", "ffv1", "-an", "-y", input]);
+            await Run("ffmpeg", arguments.ToArray());
+            var probe = await Probe(input);
+            using var session = new TranscodeSession(83, input,
+                new PlaybackPlan(PlaybackMode.Hls, false, false), probe.DurationSeconds!.Value,
+                Path.Combine(dir, "segments"), Tool("ffmpeg"), "libopenh264", NullLogger.Instance,
+                probe, Tool("ffprobe"));
+            var durations = (await session.GetPlaylistAsync()).Split('\n').Where(l => l.StartsWith("#EXTINF:"))
+                .Select(l => double.Parse(l[8..].TrimEnd(','), CultureInfo.InvariantCulture)).ToArray();
+            var count = 0;
+            var offset = 0.0;
+            for (var index = 0; index < session.TotalSegments; index++)
+            {
+                var file = await session.GetSegmentAsync(index);
+                Assert.NotNull(file);
+                var times = await PacketTimes(file!, "v:0");
+                Assert.InRange(times[0] - offset, -0.001, 0.001);
+                count += (await FrameHashes(file!)).Count;
+                offset += durations[index];
+            }
+            Assert.Equal((await FrameHashes(input)).Count, count);
+        }
+        finally { TryDelete(dir); }
+    }
+
+    [Fact]
+    public async Task Concurrent_distant_seeks_finish_without_leaving_a_stranded_request()
+    {
+        if (ToolDirectory is null) return;
+        var input = Path.Combine(AppContext.BaseDirectory, "Fixtures", "h264-bframes-eac3.mkv");
+        var dir = NewDir();
+        try
+        {
+            var probe = await Probe(input);
+            using var session = new TranscodeSession(84, input,
+                new PlaybackPlan(PlaybackMode.Hls, true, false), probe.DurationSeconds!.Value,
+                Path.Combine(dir, "segments"), Tool("ffmpeg"), "libopenh264", NullLogger.Instance,
+                probe, Tool("ffprobe"));
+            await session.GetPlaylistAsync();
+            var left = session.GetSegmentAsync(0);
+            var right = session.GetSegmentAsync(4);
+            await Task.WhenAll(left, right).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(await left is not null || await right is not null);
+            Assert.NotNull(await session.GetSegmentAsync(0));
+        }
+        finally { TryDelete(dir); }
+    }
+
+    [Theory]
+    [InlineData("smpte2084")]
+    [InlineData("arib-std-b67")]
+    public async Task Synthetic_hdr_markers_tone_map_to_tagged_rec709(string transfer)
+    {
+        if (ToolDirectory is null) return;
+        var dir = NewDir();
+        try
+        {
+            var input = Path.Combine(dir, "marker.mkv");
+            // A synthetic 10-bit marker tests the filter contract; it is not a mastered HDR movie.
+            await Run("ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "testsrc2=size=160x90:rate=24:duration=1", "-pix_fmt", "yuv420p10le", "-c:v", "ffv1",
+                "-color_primaries", "bt2020", "-color_trc", transfer, "-colorspace", "bt2020nc", "-an", "-y", input);
+            var probe = (await Probe(input)) with { ColorTransfer = transfer, ColorPrimaries = "bt2020" };
+            Assert.True(probe.IsHdr);
+            using var session = new TranscodeSession(85, input,
+                new PlaybackPlan(PlaybackMode.Hls, false, false) { RequiresToneMapping = true },
+                probe.DurationSeconds!.Value, Path.Combine(dir, "segments"), Tool("ffmpeg"), "libopenh264",
+                NullLogger.Instance, probe, Tool("ffprobe"));
+            var file = await session.GetSegmentAsync(0);
+            Assert.NotNull(file);
+            var output = await Probe(file!);
+            Assert.Equal("bt709", output.ColorPrimaries);
+            Assert.Equal("bt709", output.ColorTransfer);
+            Assert.Equal("yuv420p", output.PixelFormat);
+            Assert.False(output.IsHdr);
+            Assert.Equal(24, (await FrameHashes(file!)).Count);
+        }
+        finally { TryDelete(dir); }
+    }
+
+    [Fact]
+    public async Task Copy_seek_with_nonzero_source_pts_matches_native_segment_start()
+    {
+        if (ToolDirectory is null) return;
+        var original = Path.Combine(AppContext.BaseDirectory, "Fixtures", "h264-bframes-eac3.mkv");
+        var dir = NewDir();
+        try
+        {
+            var input = Path.Combine(dir, "shifted.mkv");
+            await Run("ffmpeg", "-hide_banner", "-loglevel", "error", "-itsoffset", "7", "-i", original,
+                "-map", "0", "-c", "copy", "-copyts", "-avoid_negative_ts", "disabled", "-y", input);
+            var probe = await Probe(input);
+            using var session = new TranscodeSession(86, input,
+                new PlaybackPlan(PlaybackMode.Hls, true, false), probe.DurationSeconds!.Value,
+                Path.Combine(dir, "segments"), Tool("ffmpeg"), "libopenh264", NullLogger.Instance,
+                probe, Tool("ffprobe"));
+            var durations = (await session.GetPlaylistAsync()).Split('\n').Where(l => l.StartsWith("#EXTINF:"))
+                .Select(l => double.Parse(l[8..].TrimEnd(','), CultureInfo.InvariantCulture)).ToArray();
+            Assert.InRange(durations.Sum(), 25, 25.1);
+            var first = await session.GetSegmentAsync(2);
+            Assert.NotNull(first);
+            Assert.InRange((await PacketTimes(first!, "v:0"))[0] - durations.Take(2).Sum() - 7, -0.001, 0.001);
+            Assert.NotNull(await session.GetSegmentAsync(session.TotalSegments - 1));
+        }
+        finally { TryDelete(dir); }
+    }
+
+    [Fact]
+    public async Task Changing_audio_invalidates_cache_and_preserves_video_timeline()
+    {
+        if (ToolDirectory is null) return;
+        var original = Path.Combine(AppContext.BaseDirectory, "Fixtures", "h264-bframes-eac3.mkv");
+        var dir = NewDir();
+        try
+        {
+            var input = Path.Combine(dir, "two-audio.mkv");
+            await Run("ffmpeg", "-hide_banner", "-loglevel", "error", "-i", original, "-f", "lavfi", "-i",
+                "sine=frequency=880:sample_rate=48000:duration=25", "-map", "0:v", "-map", "0:a", "-map", "1:a",
+                "-c:v", "copy", "-c:a", "eac3", "-b:a", "96k", "-shortest", "-y", input);
+            var probe = await Probe(input);
+            Assert.Equal(2, probe.AudioTracks.Count);
+            using var session = new TranscodeSession(87, input,
+                new PlaybackPlan(PlaybackMode.Hls, true, false), probe.DurationSeconds!.Value,
+                Path.Combine(dir, "segments"), Tool("ffmpeg"), "libopenh264", NullLogger.Instance,
+                probe, Tool("ffprobe"));
+            await session.GetPlaylistAsync();
+            var file = await session.GetSegmentAsync(2);
+            Assert.NotNull(file);
+            var before = await PacketTimes(file!, "v:0");
+            var audioBefore = await PacketHashes(file!, "a:0");
+            session.SetAudio(1);
+            Assert.Empty(Directory.EnumerateFiles(session.WorkingDirectory, "seg*.ts"));
+            file = await session.GetSegmentAsync(2);
+            Assert.NotNull(file);
+            Assert.Equal(before, await PacketTimes(file!, "v:0"));
+            Assert.NotEqual(audioBefore, await PacketHashes(file!, "a:0"));
+        }
+        finally { TryDelete(dir); }
+    }
+
+    private static async Task<List<string>> PacketHashes(string path, string stream)
+    {
+        var output = await RunCapture("ffprobe", "-v", "error", "-select_streams", stream,
+            "-show_packets", "-show_data_hash", "sha256", "-show_entries", "packet=pts_time,data_hash", "-of", "json", path);
+        using var json = System.Text.Json.JsonDocument.Parse(output);
+        return json.RootElement.GetProperty("packets").EnumerateArray()
+            .Select(p => p.GetProperty("pts_time").GetString() + ":" + p.GetProperty("data_hash").GetString()).ToList();
     }
 
     private static async Task<MediaProbe> Probe(string path)
@@ -353,4 +523,5 @@ public sealed class TranscodeSessionTests
         return null;
     }
 }
+
 
