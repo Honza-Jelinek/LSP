@@ -10,7 +10,7 @@ A distant seek starts with an unpublished preroll interval. Native cuts are rela
 
 The producer suspends its owned child once demand is satisfied, and immediately on pause. Windows uses process suspension; Linux uses SIGSTOP/SIGCONT. A suspended FFmpeg can remain visible in the process list with no increasing CPU time or output files. Leaving the player releases the session, kills the process and removes its directory. Tests exercised Windows; Linux runtime verification remains outstanding.
 
-Completed cache entries are limited to 32 segments / 512 MiB. A completed segment exceeding that byte limit is refused. A currently open temporary segment is additional storage and does not yet have a hard byte watchdog. Input pacing and suspension bound production ahead of demand, not every possible temporary file size.
+Completed cache entries are limited to 32 segments / 512 MiB. A completed segment exceeding that byte limit is refused. A watchdog checks unfinished segments every 100 ms and terminates the owned producer if one exceeds 512 MiB. Temporary output is additional storage, and can overshoot this threshold between checks. Input pacing and suspension bound production ahead of demand.
 
 Every VOD segment declares a discontinuity because a seek/cache hit can combine files from different muxer runs. This is conservative, and it does not justify incorrect timestamps. Do not assert independent segments without proving the required decoding independence. Encoder restarts can still introduce small boundary gaps; test actual browser playback in addition to packet continuity.
 
