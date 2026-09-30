@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace LSP.Server.Tests;
 
+[Collection("Encoder working-directory lifecycle")]
 public sealed class TranscodeSessionTests
 {
     private static readonly string? ToolDirectory = FindTools();
@@ -85,6 +86,46 @@ public sealed class TranscodeSessionTests
             session.Dispose();
         }
         finally { TryDelete(dir); }
+    }
+
+    [Fact]
+    public async Task Short_silent_eof_dispose_releases_the_inherited_working_directory()
+    {
+        if (!OperatingSystem.IsWindows() || ToolDirectory is null) return;
+        var originalDirectory = Environment.CurrentDirectory;
+        var root = NewDir();
+        try
+        {
+            var input = Path.Combine(root, "short-silent.mkv");
+            await Run("ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "testsrc2=size=160x90:rate=24:duration=0.5", "-c:v", "mpeg4", "-q:v", "5", "-an", "-y", input);
+            var probe = await Probe(input);
+            // Exercise the final CSV/EOF edge repeatedly. The encoder inherits this directory;
+            // deleting it tests real kernel resource release, including an exit-code-0 teardown.
+            for (var attempt = 0; attempt < 8; attempt++)
+            {
+                var inherited = Path.Combine(root, "child-cwd-" + attempt);
+                Directory.CreateDirectory(inherited);
+                Environment.CurrentDirectory = inherited;
+                try
+                {
+                    using var session = new TranscodeSession(89, input,
+                        new PlaybackPlan(PlaybackMode.Hls, false, false), probe.DurationSeconds!.Value,
+                        Path.Combine(inherited, "segments"), Tool("ffmpeg"), "libopenh264", NullLogger.Instance,
+                        probe, Tool("ffprobe"));
+                    var file = await session.GetSegmentAsync(0);
+                    Assert.NotNull(file);
+                    Assert.NotEmpty(await PacketTimes(file!, "v:0"));
+                    session.PauseEncoding(true);
+                    session.Dispose();
+                    Assert.False(Directory.Exists(session.WorkingDirectory));
+                }
+                finally { Environment.CurrentDirectory = originalDirectory; }
+                Directory.Delete(inherited, recursive: true);
+                Assert.False(Directory.Exists(inherited));
+            }
+        }
+        finally { Environment.CurrentDirectory = originalDirectory; TryDelete(root); }
     }
 
     [Theory]
@@ -565,3 +606,8 @@ public sealed class TranscodeSessionTests
 }
 
 
+
+// Environment.CurrentDirectory is process-wide, so the EOF resource test must not
+// overlap other test collections while its FFmpeg children inherit a temporary cwd.
+[CollectionDefinition("Encoder working-directory lifecycle", DisableParallelization = true)]
+public sealed class EncoderWorkingDirectoryLifecycleCollection { }

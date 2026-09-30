@@ -732,13 +732,20 @@ public sealed class TranscodeSession : IDisposable
     private static void TryDelete(string path) { try { File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     private static void Kill(Process? process)
     {
+        if (process is null) return;
         try
         {
-            if (process is { HasExited: false })
+            // An owned Windows child can already report an exit code while a suspended
+            // final teardown thread still holds its inherited working directory. Resume
+            // before consulting HasExited, including cancellation and producer-finally paths.
+            if (OperatingSystem.IsWindows())
             {
-                process.Kill(entireProcessTree: true);
-                process.WaitForExit(5000);
+                try { NtResumeProcess(process.Handle); }
+                catch (InvalidOperationException) { /* Handle is already closed. */ }
+                catch (System.ComponentModel.Win32Exception) { /* Child is already unavailable. */ }
             }
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            process.WaitForExit(5000);
         }
         catch (InvalidOperationException) { }
         catch (System.ComponentModel.Win32Exception) { }
