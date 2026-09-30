@@ -296,3 +296,50 @@ test('paused HLS seek keeps loading until the target frame is available', async 
   assert.equal(h.hlsCalls.at(-1), 'stop')
   h.cleanup()
 })
+
+test('seek slider previews a drag and seeks once on commit only after progress and metadata are ready', async () => {
+  const h = harness({ hls: true })
+  const findSeekSlider = (node) => {
+    if (!node || typeof node !== 'object') return null
+    if (node?.props?.onChangeCommitted) return node
+    for (const child of [node?.props?.children].flat()) {
+      const found = findSeekSlider(child)
+      if (found) return found
+    }
+    return null
+  }
+  const slider = findSeekSlider(h.tree)
+  assert.ok(slider, 'seek slider is present')
+  let position = 0
+  const seeks = []
+  Object.defineProperty(h.video, 'currentTime', {
+    get: () => position,
+    set: (value) => {
+      position = value
+      seeks.push(value)
+      h.videoNode.props.onSeeking({ currentTarget: h.video })
+    },
+  })
+  try {
+    slider.props.onChangeCommitted({}, 100)
+    assert.deepEqual(seeks, [], 'commit waits for progress')
+    h.resolveProgress(null)
+    h.resolveSound({ volume: 1, muted: false })
+    await h.flush()
+    slider.props.onChangeCommitted({}, 200)
+    assert.deepEqual(seeks, [], 'commit also waits for metadata')
+    h.videoNode.props.onLoadedMetadata({ currentTarget: h.video })
+    h.video.pause()
+    h.videoNode.props.onPause({ currentTarget: h.video })
+    for (const target of [300, 400, 500]) slider.props.onChange({}, target)
+    assert.equal(h.video.currentTime, 0)
+    assert.deepEqual(seeks, [], 'drag does not assign video time')
+    assert.equal(h.hlsCalls.filter((call) => Array.isArray(call) && call[0] === 'start').length, 0)
+    slider.props.onChangeCommitted({}, 500)
+    assert.equal(h.video.currentTime, 500)
+    assert.deepEqual(seeks, [500])
+    assert.equal(h.hlsCalls.filter((call) => Array.isArray(call) && call[0] === 'start').length, 1)
+  } finally {
+    h.cleanup()
+  }
+})
