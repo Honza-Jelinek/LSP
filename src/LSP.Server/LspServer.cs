@@ -86,6 +86,7 @@ public static class LspServer
 
         app.MapLibraryEndpoints();
         app.MapStreamEndpoints();
+        app.MapPlaybackDiagnosticsEndpoints();
         app.MapProgressEndpoints();
         app.MapSettingsEndpoints();
         app.MapEnrichmentEndpoints();
