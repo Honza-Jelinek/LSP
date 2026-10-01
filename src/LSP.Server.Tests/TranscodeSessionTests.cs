@@ -274,7 +274,7 @@ public sealed class TranscodeSessionTests
                 Path.Combine(dir, "segments"), Tool("ffmpeg"), "libopenh264", NullLogger.Instance,
                 probe, Tool("ffprobe"));
             var playlist = await session.GetPlaylistAsync();
-            Assert.Contains("#EXT-X-DISCONTINUITY", playlist);
+            Assert.DoesNotContain("#EXT-X-DISCONTINUITY", playlist);
             Assert.DoesNotContain("#EXT-X-INDEPENDENT-SEGMENTS", playlist);
             // First request seeks: the unpublished native prelude must absorb demuxer preroll.
             var files = new[] { await session.GetSegmentAsync(2), await session.GetSegmentAsync(3) };
@@ -294,6 +294,82 @@ public sealed class TranscodeSessionTests
             Assert.Equal(files[0], await session.GetSegmentAsync(2));
             session.PauseEncoding(false);
             Assert.NotNull(await session.GetSegmentAsync(0));
+        }
+        finally { TryDelete(dir); }
+    }
+
+    [Fact]
+    public async Task Restarted_encoder_and_cached_segments_keep_one_audio_timeline()
+    {
+        if (ToolDirectory is null) return;
+        var input = Path.Combine(AppContext.BaseDirectory, "Fixtures", "h264-bframes-eac3.mkv");
+        var dir = NewDir();
+        try
+        {
+            var probe = await Probe(input);
+            using var session = new TranscodeSession(90, input,
+                new PlaybackPlan(PlaybackMode.Hls, true, false), probe.DurationSeconds!.Value,
+                Path.Combine(dir, "segments"), Tool("ffmpeg"), "libopenh264", NullLogger.Instance,
+                probe, Tool("ffprobe"));
+            var playlist = await session.GetPlaylistAsync();
+            Assert.DoesNotContain("#EXT-X-DISCONTINUITY", playlist);
+            var snapshots = new Dictionary<int, string>();
+            // Retain immutable copies: generation from another position must not hide a seam
+            // by overwriting an earlier cache file before the packet-level comparison.
+            foreach (var index in new[] { 2, 3, 0, 1, 4 })
+            {
+                var file = await session.GetSegmentAsync(index);
+                Assert.NotNull(file);
+                var snapshot = Path.Combine(dir, $"snapshot-{index}.ts");
+                File.Copy(file!, snapshot);
+                snapshots[index] = snapshot;
+            }
+            Assert.Equal(playlist, await session.GetPlaylistAsync());
+            var previousEnd = (double?)null;
+            foreach (var file in snapshots.OrderBy(p => p.Key).Select(p => p.Value))
+            {
+                var times = await PacketTimes(file, "a:0");
+                Assert.NotEmpty(times);
+                if (previousEnd is { } end)
+                {
+                    // This fixture has two video B-frames at 24000/1001 fps. A restart can
+                    // change AAC packet assignment around the muxer's video reorder boundary.
+                    // Bound raw overlap rather than claiming bit-exact audio across restarts;
+                    // browser PCM checks establish how hls.js handles the cached seam.
+                    var overlapBound = 2.0 * 1001 / 24000 + 1024.0 / 48000;
+                    Assert.InRange(times[0] - end, -overlapBound, 1024.0 / 48000 + 0.0001);
+                }
+                previousEnd = times[^1] + 1024.0 / 48000;
+            }
+        }
+        finally { TryDelete(dir); }
+    }
+
+    [Fact]
+    public async Task Fallback_before_publication_preserves_video_config_across_restarts()
+    {
+        if (ToolDirectory is null) return;
+        var input = Path.Combine(AppContext.BaseDirectory, "Fixtures", "h264-bframes-eac3.mkv");
+        var dir = NewDir();
+        try
+        {
+            var probe = await Probe(input);
+            using var session = new TranscodeSession(91, input,
+                new PlaybackPlan(PlaybackMode.Hls, false, false), probe.DurationSeconds!.Value,
+                Path.Combine(dir, "segments"), Tool("ffmpeg"), "unavailable_encoder", NullLogger.Instance,
+                probe, Tool("ffprobe"));
+            var initial = await session.GetSegmentAsync(0);
+            Assert.NotNull(initial);
+            var config = await RunCapture("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams",
+                "-show_data_hash", "sha256", "-show_entries", "stream=codec_name,profile,width,height,pix_fmt,extradata_hash",
+                "-of", "json", initial!);
+            var restarted = await session.GetSegmentAsync(4);
+            Assert.NotNull(restarted);
+            var restartedConfig = await RunCapture("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams",
+                "-show_data_hash", "sha256", "-show_entries", "stream=codec_name,profile,width,height,pix_fmt,extradata_hash",
+                "-of", "json", restarted!);
+            Assert.Equal(config, restartedConfig);
+            Assert.DoesNotContain("#EXT-X-DISCONTINUITY", await session.GetPlaylistAsync());
         }
         finally { TryDelete(dir); }
     }
@@ -558,7 +634,7 @@ public sealed class TranscodeSessionTests
         {
             var times = await PacketTimes(file!, "a:0");
             Assert.NotEmpty(times);
-            if (previousEnd is { } end) Assert.InRange(times[0] - end, -0.002, 0.05);
+            if (previousEnd is { } end) Assert.InRange(times[0] - end, -0.002, 0.002);
             previousEnd = times[^1] + 1024.0 / 48000;
         }
     }
@@ -611,3 +687,4 @@ public sealed class TranscodeSessionTests
 // overlap other test collections while its FFmpeg children inherit a temporary cwd.
 [CollectionDefinition("Encoder working-directory lifecycle", DisableParallelization = true)]
 public sealed class EncoderWorkingDirectoryLifecycleCollection { }
+
