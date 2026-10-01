@@ -41,4 +41,16 @@ public sealed class PlaybackDiagnosticsTests
         Assert.False(PlaybackDiagnosticsEndpoints.IsValid(new([ValidEvent with { DroppedFrames = -1 }])));
         Assert.False(PlaybackDiagnosticsEndpoints.IsValid(new([ValidEvent with { Event = new string('x', 81) }])));
     }
+
+    [Fact]
+    public void Preserves_signed_audio_timing_and_distinguishes_tracks()
+    {
+        Assert.True(PlaybackDiagnosticsEndpoints.IsValid(new([
+            ValidEvent with { Track = "audio", Start = -0.021, End = 5, Drift = -0.064 },
+            ValidEvent with { Track = "video", Start = 0, End = 5, Drift = 0 }
+        ])));
+        Assert.False(PlaybackDiagnosticsEndpoints.IsValid(new([ValidEvent with { Track = "file:///secret" }])));
+        Assert.False(PlaybackDiagnosticsEndpoints.IsValid(new([ValidEvent with { Start = double.NaN }])));
+        Assert.False(PlaybackDiagnosticsEndpoints.IsValid(new([ValidEvent with { Drift = double.NegativeInfinity }])));
+    }
 }

@@ -7,7 +7,7 @@ namespace LSP.Server.Api;
 
 public sealed record PlaybackDiagnosticEvent(double AtMs, string Event, double Position, double BufferAhead,
     string? Details = null, int? DroppedFrames = null, int? Fragment = null, double? LoadMs = null,
-    bool? Fatal = null);
+    bool? Fatal = null, string? Track = null, double? Start = null, double? End = null, double? Drift = null);
 
 public sealed record PlaybackDiagnosticBatch(IReadOnlyList<PlaybackDiagnosticEvent>? Events);
 
@@ -34,7 +34,11 @@ public static class PlaybackDiagnosticsEndpoints
         && events.All(e => e is not null && IsToken(e.Event) && (e.Details is null || IsToken(e.Details))
             && IsFiniteNonnegative(e.AtMs) && IsFiniteNonnegative(e.Position) && IsFiniteNonnegative(e.BufferAhead)
             && (e.LoadMs is null || IsFiniteNonnegative(e.LoadMs.Value))
-            && (e.DroppedFrames is null or >= 0) && (e.Fragment is null or >= 0));
+            && (e.DroppedFrames is null or >= 0) && (e.Fragment is null or >= 0)
+            && e.Track is null or "audio" or "video"
+            && (e.Start is null || double.IsFinite(e.Start.Value))
+            && (e.End is null || double.IsFinite(e.End.Value))
+            && (e.Drift is null || double.IsFinite(e.Drift.Value)));
 
     private static bool IsFiniteNonnegative(double number) => double.IsFinite(number) && number >= 0;
     private static bool IsToken(string? token) => token is { Length: > 0 and <= 80 }

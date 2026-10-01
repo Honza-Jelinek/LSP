@@ -39,9 +39,22 @@ test('diagnostics bound storage, capture real buffer and send only safe finite f
     assert.equal(requests[0].events[0].droppedFrames, 4)
     assert.ok(!JSON.stringify(requests).includes('secret'))
     await Promise.resolve()
+    callbacks.get(Hls.Events.LEVEL_PTS_UPDATED)!('', {
+      frag: { sn: 20 }, type: 'audio', start: -0.021, end: 5, drift: -0.064,
+    })
+    callbacks.get(Hls.Events.LEVEL_PTS_UPDATED)!('', {
+      frag: { sn: 20 }, type: 'video', start: 0, end: 5, drift: Number.NaN,
+    })
     dispose()
     assert.equal(listeners.size, 0)
     assert.ok(requests.length >= 2)
+    const timings = requests.at(-1).events.filter((e: any) => e.event === 'fragment-pts')
+    assert.equal(timings.length, 2)
+    assert.equal(timings[0].track, 'audio')
+    assert.equal(timings[0].start, -0.021)
+    assert.equal(timings[0].drift, -0.064)
+    assert.equal(timings[1].track, 'video')
+    assert.equal(timings[1].drift, undefined)
   } finally {
     globalThis.fetch = originalFetch
     globalThis.window = originalWindow

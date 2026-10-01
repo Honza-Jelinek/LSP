@@ -35,10 +35,13 @@ export function capturePlayback(hls: Hls, video: HTMLVideoElement, mediaFileId: 
         bufferAhead = video.buffered.end(i) - video.currentTime
     }
     const finite = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
+    const signedFinite = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : undefined
     pending.push({ atMs: Date.now(), event, details: fields.details,
       position: finite(video.currentTime) ?? 0, bufferAhead,
       droppedFrames: finite(quality?.droppedVideoFrames), fragment: finite(fields.fragment),
-      loadMs: finite(fields.loadMs), fatal: fields.fatal })
+      loadMs: finite(fields.loadMs), fatal: fields.fatal,
+      track: fields.track === 'audio' || fields.track === 'video' ? fields.track : undefined,
+      start: signedFinite(fields.start), end: signedFinite(fields.end), drift: signedFinite(fields.drift) })
     // Keep the newest batch, so a fatal event is never hidden behind a retry storm.
     if (pending.length > 30) pending.splice(0, pending.length - 30)
     if (fields.fatal) flush(true)
@@ -55,7 +58,7 @@ export function capturePlayback(hls: Hls, video: HTMLVideoElement, mediaFileId: 
     appendMs: round(stats.buffering.end - stats.buffering.start),
   }))
   hls.on(Hls.Events.LEVEL_PTS_UPDATED, (_, data) => record('fragment-pts', {
-    fragment: data.frag.sn, start: round(data.start), end: round(data.end),
+    fragment: data.frag.sn, track: data.type, start: round(data.start), end: round(data.end),
     drift: round(data.drift),
   }))
   hls.on(Hls.Events.FPS_DROP, (_, data) => record('fps-drop', {
