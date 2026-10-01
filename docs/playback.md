@@ -12,7 +12,9 @@ The producer suspends its owned child once demand is satisfied, and immediately 
 
 Completed cache entries are limited to 32 segments / 512 MiB. A completed segment exceeding that byte limit is refused. A watchdog checks unfinished segments every 100 ms and terminates the owned producer if one exceeds 512 MiB. Temporary output is additional storage, and can overshoot this threshold between checks. Input pacing and suspension bound production ahead of demand.
 
-Every VOD segment declares a discontinuity because a seek/cache hit can combine files from different muxer runs. This is conservative, and it does not justify incorrect timestamps. Do not assert independent segments without proving the required decoding independence. Encoder restarts can still introduce small boundary gaps; test actual browser playback in addition to packet continuity.
+A VOD playlist preserves the continuous source timeline across native segments. Do not declare a discontinuity at every segment: repeated initialization in the browser reproduced short audio gaps even with continuous source packets. The video encoder is fixed after the first segment is published, so later fallback cannot mix codec configurations with already buffered data. Initial fallback remains available. Changing audio creates a fresh client session and invalidates the previous cache.
+
+Seek/cache combinations can still require AAC frame trimming across different encoder runs. Raw packet overlap is not equivalent to silence on the browser timeline; account for SourceBuffer.timestampOffset and measure decoded audio. Do not assert independent segments without proving the required decoding independence. Validate seeking and cache mixing as well as uninterrupted playback.
 
 ## Compatibility and HDR
 
@@ -26,4 +28,4 @@ Run server tests with the tested FFmpeg/ffprobe binaries available in `tools/ffm
 
 Relevant coverage includes adjacent packet PTS/payload uniqueness, actual start/end versus VOD timing, AAC continuity, 29.97/60 fps and VFR frame preservation, nonzero input origin, audio replacement, shared cancellation, concurrent seeks, pause and disposal. Validate the real React/hls.js player through uninterrupted playback, initial resume, paused seek, cache mixing and leaving the player. Verify the local HLS worker is running. FFmpeg exit code 0 alone cannot prove valid segments.
 
-Structured client diagnostics are bounded in memory and sent in small batches to the daily application log. They include nonfatal HLS error details, buffer, dropped frames and fragment load timing. They do not send raw errors, media paths or URLs. Inspect the startup version/build stamp before attributing a report to current code.
+Structured client diagnostics are bounded in memory and sent in small batches to the daily application log. They include nonfatal HLS error details, buffer, dropped frames, fragment load timing and separate audio/video PTS with signed drift. They do not send raw errors, media paths or URLs. Inspect the startup version/build stamp before attributing a report to current code. Zero dropped video frames alone does not prove uninterrupted audio.
