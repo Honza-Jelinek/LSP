@@ -135,7 +135,7 @@ public sealed class TranscodeSession : IDisposable
         sb.Append("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n");
         for (var i = 0; i < boundaries.Length - 1; i++)
         {
-            sb.Append("#EXT-X-DISCONTINUITY\n#EXTINF:").Append((boundaries[i + 1] - boundaries[i]).ToString("F6", Culture))
+            sb.Append("#EXTINF:").Append((boundaries[i + 1] - boundaries[i]).ToString("F6", Culture))
                 .Append(",\nseg").Append(i.ToString("D5", Culture)).Append(".ts\n");
         }
         return sb.Append("#EXT-X-ENDLIST\n").ToString();
@@ -570,9 +570,10 @@ public sealed class TranscodeSession : IDisposable
 
     private string[] EncoderProfiles()
     {
-        // Hardware must be explicitly requested. A failed launch falls back to a bundled software encoder.
+        // Hardware must be explicitly requested. Fallback is allowed only before any segment
+        // has been published; later runs must preserve the cached stream's SPS/PPS configuration.
         if (_selectedEncoder is { } selected)
-            return selected == "libopenh264" ? [selected] : [selected, "libopenh264"];
+            return [selected];
         return _preferredEncoder switch
         {
             "h264_mf" => ["h264_mf", "libopenh264"],
