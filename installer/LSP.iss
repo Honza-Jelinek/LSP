@@ -32,6 +32,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+; Vite bundly mají v názvu hash, update by jinak nechával staré soubory ležet.
+Type: filesandordirs; Name: "{app}\wwwroot"
+
 [Files]
 Source: "..\artifacts\publish\LSP\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
